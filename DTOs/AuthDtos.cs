@@ -23,5 +23,5 @@ public sealed class LoginRequest
     public string Password { get; set; } = string.Empty;
 }
 
-public sealed record AccountResponse(int Id, string Username);
-public sealed record LoginResponse(string Token, string Username);
+public sealed record AccountResponse(int Id, string Username, string AccountCode);
+public sealed record LoginResponse(string Token, string Username, string Role);
