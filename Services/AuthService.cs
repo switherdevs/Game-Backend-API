@@ -11,7 +11,7 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace GameApi.Services;
 
-public sealed class AuthService(AppDbContext db, IConfiguration configuration)
+public sealed class AuthService(AppDbContext db, IConfiguration configuration, ILogger<AuthService> logger)
 {
     private static readonly char[] CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".ToCharArray();
     private readonly PasswordHasher<Account> passwordHasher = new();
@@ -115,9 +115,6 @@ public sealed class AuthService(AppDbContext db, IConfiguration configuration)
         if (passwordHasher.VerifyHashedPassword(account, account.PasswordHash, request.CurrentPassword) == PasswordVerificationResult.Failed)
             return (false, "Mật khẩu hiện tại không đúng");
 
-        if (request.NewPassword == request.CurrentPassword)
-            return (false, "Mật khẩu mới không được trùng mật khẩu cũ");
-
         account.PasswordHash = passwordHasher.HashPassword(account, request.NewPassword);
         await db.SaveChangesAsync();
 
@@ -126,22 +123,38 @@ public sealed class AuthService(AppDbContext db, IConfiguration configuration)
 
     public async Task EnsureAdminAsync()
     {
-        var adminUsername = configuration["SeedAdmin:Username"] ?? "admin";
-        var adminPassword = configuration["SeedAdmin:Password"] ?? "Admin@123";
+        // No known default credentials in source. Environment variables (or user-secrets)
+        // are the only source for the initial admin password.
+        var adminUsername = Environment.GetEnvironmentVariable("SEED_ADMIN_USERNAME")
+            ?? configuration["SeedAdmin:Username"];
+        var adminPassword = Environment.GetEnvironmentVariable("SEED_ADMIN_PASSWORD")
+            ?? configuration["SeedAdmin:Password"];
+
+        if (string.IsNullOrWhiteSpace(adminUsername) || string.IsNullOrWhiteSpace(adminPassword))
+        {
+            logger.LogWarning("SeedAdmin credentials are not configured; skipping admin initialization.");
+            return;
+        }
 
         var adminUser = await db.Accounts.SingleOrDefaultAsync(a => a.Username == adminUsername);
         if (adminUser != null)
         {
-            adminUser.RoleId = 1;
+            // Never overwrite an existing password — local password changes must survive restarts.
+            var changed = false;
+            if (adminUser.RoleId != 1)
+            {
+                adminUser.RoleId = 1;
+                changed = true;
+            }
             if (string.IsNullOrEmpty(adminUser.AccountCode))
             {
                 adminUser.AccountCode = await GenerateUniqueAccountCodeAsync();
+                changed = true;
             }
-            if (passwordHasher.VerifyHashedPassword(adminUser, adminUser.PasswordHash, adminPassword) == PasswordVerificationResult.Failed)
+            if (changed)
             {
-                adminUser.PasswordHash = passwordHasher.HashPassword(adminUser, adminPassword);
+                await db.SaveChangesAsync();
             }
-            await db.SaveChangesAsync();
             return;
         }
 
@@ -158,5 +171,6 @@ public sealed class AuthService(AppDbContext db, IConfiguration configuration)
 
         db.Accounts.Add(adminAccount);
         await db.SaveChangesAsync();
+        logger.LogInformation("Initial admin account '{Username}' created from environment configuration.", adminUsername);
     }
 }

@@ -142,6 +142,7 @@ public sealed class AdminService(AppDbContext db)
     private static AdminTopupResponse ToAdminResponse(TopupOrder o) =>
         new(
             o.Id,
+            o.OrderCode,
             o.AccountId,
             o.Account?.Username ?? string.Empty,
             o.Account?.AccountCode ?? string.Empty,

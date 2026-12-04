@@ -19,6 +19,7 @@ public sealed class CreateTopupRequest
 
 public sealed record TopupOrderResponse(
     int Id,
+    string OrderCode,
     int PackageId,
     string PackageName,
     decimal Amount,

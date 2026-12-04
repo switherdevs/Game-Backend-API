@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using GameApi.Data;
 using GameApi.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -8,12 +10,24 @@ using Microsoft.OpenApi.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddControllers();
+// Origin allowlist is configuration-driven (Security:AllowedOrigins__0 in production).
+// Default keeps local development working without embedding secrets in source.
+var allowedOrigins = builder.Configuration.GetSection("Security:AllowedOrigins").Get<string[]>()
+    ?? ["http://localhost:3000"];
+
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+    {
+        // MySQL trả DateTime không kèm Kind nên mặc định JSON thiếu hậu tố Z khiến trình duyệt
+        // hiểu nhầm là giờ máy và lệch 7 tiếng. Mọi cột thời gian đều lưu UTC (Mục 9.1),
+        // nên đánh dấu Unspecified là Utc trước khi serialize.
+        options.JsonSerializerOptions.Converters.Add(new UtcDateTimeConverter());
+        options.JsonSerializerOptions.Converters.Add(new NullableUtcDateTimeConverter());
+    });
 builder.Services.AddCors(options => options.AddPolicy("fe", policy =>
-    policy.WithOrigins("http://localhost:3000")
+    policy.WithOrigins(allowedOrigins)
         .WithMethods("GET", "POST", "PUT", "DELETE")
-        .AllowAnyHeader()
-        .AllowCredentials()));
+        .AllowAnyHeader()));
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
@@ -58,51 +72,28 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
         ClockSkew = TimeSpan.Zero,
         RoleClaimType = System.Security.Claims.ClaimTypes.Role
     };
-    options.Events = new JwtBearerEvents
-    {
-        OnMessageReceived = context =>
-        {
-            if (context.Request.Cookies.TryGetValue("token", out var token) && !string.IsNullOrEmpty(token))
-            {
-                context.Token = token;
-            }
-            return Task.CompletedTask;
-        }
-    };
 });
 builder.Services.AddAuthorization();
 
 var app = builder.Build();
 
+// Mục 7.3 bước 3: ngay sau Migrate (cùng scope) gọi EnsureAdmin để tạo tài khoản admin đầu tiên.
 using (var scope = app.Services.CreateScope())
 {
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    await db.Database.MigrateAsync();
+
     var authService = scope.ServiceProvider.GetRequiredService<AuthService>();
-    try
-    {
-        await authService.EnsureAdminAsync();
-    }
-    catch
-    {
-        // Suppress during initial migration if tables not yet created
-    }
+    await authService.EnsureAdminAsync();
 }
 
 app.UseExceptionHandler(exceptionApp =>
 {
     exceptionApp.Run(async context =>
     {
-        var exceptionHandlerPathFeature = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>();
-        var ex = exceptionHandlerPathFeature?.Error;
-        var innerEx = ex?.InnerException?.Message;
-
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
         context.Response.ContentType = "application/json; charset=utf-8";
-        await context.Response.WriteAsJsonAsync(new { 
-            message = "Đã xảy ra lỗi trên máy chủ.",
-            detail = ex?.Message,
-            inner = innerEx,
-            stack = ex?.StackTrace
-        });
+        await context.Response.WriteAsJsonAsync(new { message = "Đã xảy ra lỗi trên máy chủ." });
     });
 });
 
@@ -113,3 +104,47 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 app.Run();
+
+/// <summary>Serialize DateTime dạng UTC (có hậu tố Z) kể cả khi Kind là Unspecified.</summary>
+internal sealed class UtcDateTimeConverter : JsonConverter<DateTime>
+{
+    public override DateTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var value = reader.GetDateTime();
+        return value.Kind == DateTimeKind.Utc ? value : DateTime.SpecifyKind(value, DateTimeKind.Utc);
+    }
+
+    public override void Write(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options)
+    {
+        var utc = value.Kind == DateTimeKind.Utc
+            ? value
+            : DateTime.SpecifyKind(value, DateTimeKind.Utc);
+        writer.WriteStringValue(utc.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"));
+    }
+}
+
+internal sealed class NullableUtcDateTimeConverter : JsonConverter<DateTime?>
+{
+    public override DateTime? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+            return null;
+
+        var value = reader.GetDateTime();
+        return value.Kind == DateTimeKind.Utc ? value : DateTime.SpecifyKind(value, DateTimeKind.Utc);
+    }
+
+    public override void Write(Utf8JsonWriter writer, DateTime? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        var utc = value.Value.Kind == DateTimeKind.Utc
+            ? value.Value
+            : DateTime.SpecifyKind(value.Value, DateTimeKind.Utc);
+        writer.WriteStringValue(utc.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"));
+    }
+}

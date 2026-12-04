@@ -20,9 +20,10 @@ D:\AI\Skibidi_API_game\  Backend ASP.NET Core
   Migrations/              EF Core migrations hiện có
   run-local.ps1            Khởi chạy API, hỏi secrets ẩn
 D:\AI\feGame\             Frontend Next.js
-  app/                     Trang chủ, đăng nhập, tài khoản, nguồn ảnh
-  lib/api.js               Fetch API, JWT và xử lý response tập trung
-  tests/api.test.js        Unit tests cho API helper
+  app/                     Trang chủ, đăng nhập, nạp tiền, nguồn ảnh, quản trị, tài khoản
+  lib/api.js               Fetch API tập trung (credentials: include, token trong HttpOnly cookie)
+  lib/format.js, lib/bank-demo.js  Helpers định dạng và ngân hàng demo
+  tests/                   api.test.js, e2e-lab8.test.js, frontend-audit.test.js (Playwright)
   .env.example             Mẫu URL Backend
 ```
 
@@ -111,7 +112,7 @@ npm run build
 
 Kiểm tra ownership và DELETE cần Backend kết nối database thật. Dùng hai tài khoản A/B: A tạo hai nhân vật; B xóa ID của A phải nhận 404 và dữ liệu còn nguyên; A xóa thành công phải nhận 204; xóa lại nhận 404; GET của A không còn ID đó.
 
-Giao diện có bốn route: `/`, `/dang-nhap`, `/tai-khoan`, `/nguon-anh`. Kiểm tra responsive ở 1920, 1366 và 390 px; đảm bảo không cuộn ngang. Các yêu cầu screenshot TC-A01–A07 và TC-B01–B13 được liệt kê trong tài liệu Lab gốc.
+Giao diện có sáu route: `/`, `/dang-nhap`, `/nap-tien`, `/nguon-anh`, `/quan-tri`, `/tai-khoan`. Kiểm tra responsive ở 1920, 1366 và 390 px; đảm bảo không cuộn ngang. Các yêu cầu screenshot TC-A01–A07 và TC-B01–B13 được liệt kê trong tài liệu Lab gốc.
 
 ## Status code và lỗi phổ biến
 

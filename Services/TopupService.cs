@@ -87,6 +87,7 @@ public sealed class TopupService(AppDbContext db)
     public static TopupOrderResponse ToResponse(TopupOrder o, string transferContent) =>
         new(
             o.Id,
+            o.OrderCode,
             o.PackageId,
             o.Package?.Name ?? string.Empty,
             o.AmountVnd,

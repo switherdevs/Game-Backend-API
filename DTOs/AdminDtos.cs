@@ -4,6 +4,7 @@ namespace GameApi.DTOs;
 
 public sealed record AdminTopupResponse(
     int Id,
+    string OrderCode,
     int AccountId,
     string Username,
     string AccountCode,
