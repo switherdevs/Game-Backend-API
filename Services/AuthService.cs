@@ -11,13 +11,16 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace GameApi.Services;
 
+public sealed record AuthSessionPayload(string SessionKey, string Username, string Role);
+
 public sealed class AuthService(
     AppDbContext db,
     IConfiguration configuration,
     ServerIdentity serverIdentity,
+    AuthTokenProtector tokenProtector,
     ILogger<AuthService> logger)
 {
-    /// <summary>Claim mang danh tính tiến trình server, dùng để vô hiệu token sau restart.</summary>
+    // Claim lưu định danh tiến trình server để từ chối token cũ sau khi restart
     public const string ServerIdentityClaim = "sid";
 
     private static readonly char[] CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".ToCharArray();
@@ -25,6 +28,7 @@ public sealed class AuthService(
 
     public async Task<string> GenerateUniqueAccountCodeAsync()
     {
+        // Sinh mã tài khoản ngẫu nhiên dạng GAxxxxxx và kiểm tra trùng trong DB
         while (true)
         {
             var chars = new char[8];
@@ -32,7 +36,7 @@ public sealed class AuthService(
             chars[1] = 'A';
             for (var i = 2; i < 8; i++)
             {
-                chars[i] = CodeAlphabet[RandomNumberGenerator.GetInt32(CodeAlphabet.Length)];
+                chars[i] = CodeAlphabet[Random.Shared.Next(CodeAlphabet.Length)];
             }
 
             var code = new string(chars);
@@ -66,34 +70,73 @@ public sealed class AuthService(
         return new AccountResponse(account.Id, account.Username, account.AccountCode);
     }
 
-    public async Task<LoginResponse?> LoginAsync(LoginRequest request)
+    public async Task<AuthSessionPayload?> LoginAsync(LoginRequest request)
     {
         var username = request.Username.Trim();
         var account = await db.Accounts
             .Include(a => a.Role)
             .SingleOrDefaultAsync(item => item.Username == username);
 
-        if (account is null || passwordHasher.VerifyHashedPassword(account, account.PasswordHash, request.Password) == PasswordVerificationResult.Failed)
+        // Kiểm tra tồn tại tài khoản và xác thực mật khẩu băm
+        if (account is null
+            || passwordHasher.VerifyHashedPassword(account, account.PasswordHash, request.Password) == PasswordVerificationResult.Failed)
+        {
             return null;
+        }
 
         var roleName = account.Role?.Name ?? "Player";
-        var keyText = configuration["Jwt:Key"] ?? throw new InvalidOperationException("JWT signing key is not configured.");
+        var rawJwt = CreateJwt(account.Id, account.Username, roleName);
+
+        // Giấu JWT vào session key (key_<random>) trên server, không trả JWT thô
+        var sessionKey = tokenProtector.Protect(rawJwt);
+
+        logger.LogDebug(
+            "Issued session key {MaskedKey} for account id {AccountId}.",
+            AuthTokenProtector.MaskToken(sessionKey),
+            account.Id);
+
+        return new AuthSessionPayload(sessionKey, account.Username, roleName);
+    }
+
+    public void Logout(string? cookieValue)
+    {
+        tokenProtector.Revoke(cookieValue);
+    }
+
+    private string CreateJwt(int accountId, string username, string roleName)
+    {
+        var keyText = configuration["Jwt:Key"];
+        if (string.IsNullOrWhiteSpace(keyText))
+            throw new InvalidOperationException("JWT signing key is not configured.");
+
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(keyText));
         var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        // Gắn claim "sid" theo serverIdentity.Id để token cũ bị vô hiệu khi restart server
         var claims = new[]
         {
-            new Claim(ClaimTypes.NameIdentifier, account.Id.ToString()),
-            new Claim(ClaimTypes.Name, account.Username),
+            new Claim(ClaimTypes.NameIdentifier, accountId.ToString()),
+            new Claim(ClaimTypes.Name, username),
             new Claim(ClaimTypes.Role, roleName),
-            // Danh tính tiến trình server: token phát ra trước một lần restart sẽ bị từ chối.
-            new Claim(AuthService.ServerIdentityClaim, serverIdentity.Id)
+            new Claim(ServerIdentityClaim, serverIdentity.Id)
         };
+
         var token = new JwtSecurityToken(
             claims: claims,
             expires: DateTime.UtcNow.AddDays(1),
             signingCredentials: credentials);
 
-        return new LoginResponse(new JwtSecurityTokenHandler().WriteToken(token), account.Username, roleName);
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    public static bool IsSameServerIdentity(string? tokenServerId, string currentServerId)
+    {
+        if (string.IsNullOrEmpty(tokenServerId) || string.IsNullOrEmpty(currentServerId))
+            return false;
+
+        var left = Encoding.UTF8.GetBytes(tokenServerId);
+        var right = Encoding.UTF8.GetBytes(currentServerId);
+        return CryptographicOperations.FixedTimeEquals(left, right);
     }
 
     public async Task<AccountProfileResponse?> GetProfileAsync(int accountId)
@@ -132,8 +175,6 @@ public sealed class AuthService(
 
     public async Task EnsureAdminAsync()
     {
-        // No known default credentials in source. Environment variables (or user-secrets)
-        // are the only source for the initial admin password.
         var adminUsername = Environment.GetEnvironmentVariable("SEED_ADMIN_USERNAME")
             ?? configuration["SeedAdmin:Username"];
         var adminPassword = Environment.GetEnvironmentVariable("SEED_ADMIN_PASSWORD")
@@ -148,7 +189,6 @@ public sealed class AuthService(
         var adminUser = await db.Accounts.SingleOrDefaultAsync(a => a.Username == adminUsername);
         if (adminUser != null)
         {
-            // Never overwrite an existing password — local password changes must survive restarts.
             var changed = false;
             if (adminUser.RoleId != 1)
             {

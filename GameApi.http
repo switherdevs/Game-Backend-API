@@ -1,4 +1,4 @@
-@GameApi_HostAddress = http://localhost:5254
+@GameApi_HostAddress = http://127.0.0.1:5254
 
 GET {{GameApi_HostAddress}}/weatherforecast/
 Accept: application/json

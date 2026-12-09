@@ -7,76 +7,82 @@ using Microsoft.AspNetCore.Mvc;
 namespace GameApi.Controllers;
 
 [ApiController]
-[Route("api/auth")]
-public sealed class AuthController(AuthService authService, AuthTokenProtector tokenProtector) : ControllerBase
+[Route("api/[controller]")]
+public sealed class AuthController(
+    AuthService authService,
+    AuthTokenProtector tokenProtector) : ControllerBase
 {
-    /// <summary>
-    /// Client native (Unity) không dùng được cookie HttpOnly nên vẫn nhận token trong JSON
-    /// khi tự khai báo bằng header này. Mặc định (trình duyệt) = cookie-only.
-    /// </summary>
-    private bool IsNativeClient =>
-        string.Equals(Request.Headers["X-Client-Type"].ToString(), "native", StringComparison.OrdinalIgnoreCase);
-
     [HttpPost("register")]
-    [ProducesResponseType<AccountResponse>(StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public async Task<IActionResult> Register(RegisterRequest request)
+    public async Task<IActionResult> Register([FromBody] RegisterRequest request)
     {
-        var account = await authService.RegisterAsync(request);
-        return account is null
-            ? Conflict(new { message = "Tên đăng nhập đã tồn tại" })
-            : StatusCode(StatusCodes.Status201Created, account);
+        var created = await authService.RegisterAsync(request);
+        if (created is null)
+            return Conflict(new { message = "Tên đăng nhập đã tồn tại." });
+
+        return Ok(created);
     }
 
     [HttpPost("login")]
-    [ProducesResponseType<LoginResponse>(StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    public async Task<IActionResult> Login(LoginRequest request)
+    public async Task<IActionResult> Login([FromBody] LoginRequest request)
     {
-        var result = await authService.LoginAsync(request);
-        if (result?.Token is null)
-            return Unauthorized(new { message = "Sai tên đăng nhập hoặc mật khẩu" });
+        var payload = await authService.LoginAsync(request);
+        if (payload is null)
+            return Unauthorized(new { message = "Sai tên đăng nhập hoặc mật khẩu." });
 
-        // Client native: giữ hợp đồng cũ (token trong JSON, tự gắn Authorization: Bearer).
-        if (IsNativeClient)
-            return Ok(result);
-
-        // Trình duyệt: token chỉ nằm trong cookie HttpOnly đã mã hoá AES-256-GCM.
-        // Không trả token trong JSON để JS/DevTools không đọc được JWT thô.
+        // Ghi cookie HttpOnly chỉ chứa session key (key_<random>), giấu JWT ở server
+        var cookieOptions = tokenProtector.CreateCookieOptions(Request);
         Response.Cookies.Append(
             AuthTokenProtector.CookieName,
-            tokenProtector.Protect(result.Token),
-            tokenProtector.CreateCookieOptions(Request));
+            payload.SessionKey,
+            cookieOptions);
 
-        return Ok(new { username = result.Username, role = result.Role });
+        return Ok(new
+        {
+            username = payload.Username,
+            role = payload.Role
+        });
     }
 
     [HttpPost("logout")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
     public IActionResult Logout()
     {
-        Response.Cookies.Delete(
-            AuthTokenProtector.CookieName,
-            tokenProtector.CreateCookieOptions(Request));
+        var existingCookie = Request.Cookies[AuthTokenProtector.CookieName];
+        authService.Logout(existingCookie);
 
-        return NoContent();
+        var cookieOptions = tokenProtector.CreateCookieOptions(Request);
+        cookieOptions.MaxAge = null;
+        Response.Cookies.Delete(AuthTokenProtector.CookieName, cookieOptions);
+
+        return Ok(new { message = "Đã đăng xuất." });
     }
 
-    [HttpGet("me")]
     [Authorize]
-    [ProducesResponseType<AccountProfileResponse>(StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [HttpGet("me")]
     public async Task<IActionResult> Me()
     {
-        if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var accountId))
-            return Unauthorized(new { message = "Chưa đăng nhập" });
+        var idValue = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!int.TryParse(idValue, out var accountId))
+            return Unauthorized();
 
         var profile = await authService.GetProfileAsync(accountId);
         if (profile is null)
-            return Unauthorized(new { message = "Chưa đăng nhập" });
+            return NotFound();
 
         return Ok(profile);
+    }
+
+    [Authorize]
+    [HttpPost("change-password")]
+    public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordRequest request)
+    {
+        var idValue = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!int.TryParse(idValue, out var accountId))
+            return Unauthorized();
+
+        var (success, errorMessage) = await authService.ChangePasswordAsync(accountId, request);
+        if (!success)
+            return BadRequest(new { message = errorMessage ?? "Đổi mật khẩu thất bại." });
+
+        return Ok(new { message = "Đổi mật khẩu thành công." });
     }
 }

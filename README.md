@@ -44,7 +44,7 @@ cd D:\AI\Skibidi_API_game
 
 Nhập mật khẩu MySQL root và JWT signing key tại prompt ẩn. Key cần ít nhất 32 byte. Không nhập secrets vào lệnh dòng, file cấu hình, Git hoặc chat. Script truyền secrets trong environment của tiến trình Backend khi chạy và xóa chúng khi dừng.
 
-API dùng `http://localhost:5254` theo `Properties/launchSettings.json`. Swagger: `http://localhost:5254/swagger`.
+API dùng `http://127.0.0.1:5254` theo `Properties/launchSettings.json`. Swagger: `http://127.0.0.1:5254/swagger`.
 
 Nếu PowerShell chặn script trong phiên hiện tại, chỉ cho phép script cục bộ trong process hiện tại rồi chạy lại:
 
@@ -64,9 +64,9 @@ npm install
 npm run dev
 ```
 
-`.env.local` phải đặt `NEXT_PUBLIC_API_URL=http://localhost:5254` (không có dấu `/` cuối). Sau khi đổi biến, khởi động lại `npm run dev`. Mở `http://localhost:3000`.
+`.env.local` phải đặt `NEXT_PUBLIC_API_URL=http://127.0.0.1:5254` (không có dấu `/` cuối). Sau khi đổi biến, khởi động lại `npm run dev`. Mở `http://localhost:3000`.
 
-Chỉ mở web qua `localhost`, không dùng `127.0.0.1`: CORS chỉ cho phép chính xác `http://localhost:3000`.
+Chỉ mở Frontend qua `localhost`, KHÔNG mở bằng `127.0.0.1` — API cố ý nằm ở `127.0.0.1:5254` (khác host) nên cookie phiên không thuộc domain `localhost`, nhờ đó DevTools > Application > Cookies khi mở `http://localhost:3000` không còn dòng `auth_token`. CORS chỉ cho phép `http://localhost:3000` (và `http://127.0.0.1:3000`).
 
 ## API
 
@@ -125,7 +125,7 @@ Giao diện có sáu route: `/`, `/dang-nhap`, `/nap-tien`, `/nguon-anh`, `/quan
 - 409: username đã tồn tại.
 - `Access denied`: chạy API bằng `run-local.ps1` và nhập đúng mật khẩu MySQL.
 - JWT thiếu/ngắn: nhập signing key tối thiểu 32 byte.
-- CORS: dùng origin `http://localhost:3000` và API `http://localhost:5254`; không thay bằng IP loopback.
+- CORS: origin Frontend `http://localhost:3000`, API `http://127.0.0.1:5254`. API dùng IP loopback là CỐ Ý (tách host khỏi Frontend để cookie phiên không nằm ở domain `localhost`). Vì cookie là cross-site nên bắt buộc `SameSite=None; Secure`; bù lại `CsrfOriginGuardMiddleware` kiểm tra `Origin`/`Referer` cho POST/PUT/PATCH/DELETE.
 - API không kết nối: xác nhận MySQL, cổng 3306, Backend và URL trong `.env.local`.
 - Browser testing: dùng Chrome/Edge cài cục bộ; Playwright tích hợp cần Chrome ở vị trí được cấu hình bởi môi trường.
 

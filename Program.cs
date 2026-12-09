@@ -1,51 +1,46 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GameApi.Data;
 using GameApi.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Console;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Origin allowlist is configuration-driven (Security:AllowedOrigins__0 in production).
-// Default keeps local development working without embedding secrets in source.
+// Mọi dòng log đều đi qua RedactingConsoleFormatter để che token/key qua TokenRedactor
+builder.Logging.ClearProviders();
+builder.Logging.AddConsoleFormatter<RedactingConsoleFormatter, ConsoleFormatterOptions>();
+builder.Logging.AddConsole(options => options.FormatterName = RedactingConsoleFormatter.FormatterName);
+
 var allowedOrigins = builder.Configuration.GetSection("Security:AllowedOrigins").Get<string[]>()
     ?? ["http://localhost:3000"];
 
 builder.Services.AddControllers()
     .AddJsonOptions(options =>
     {
-        // MySQL trả DateTime không kèm Kind nên mặc định JSON thiếu hậu tố Z khiến trình duyệt
-        // hiểu nhầm là giờ máy và lệch 7 tiếng. Mọi cột thời gian đều lưu UTC (Mục 9.1),
-        // nên đánh dấu Unspecified là Utc trước khi serialize.
         options.JsonSerializerOptions.Converters.Add(new UtcDateTimeConverter());
         options.JsonSerializerOptions.Converters.Add(new NullableUtcDateTimeConverter());
+        options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
     });
+
+// Bật AllowCredentials để trình duyệt gửi kèm cookie auth_token từ Frontend
 builder.Services.AddCors(options => options.AddPolicy("fe", policy =>
     policy.WithOrigins(allowedOrigins)
         .WithMethods("GET", "POST", "PUT", "DELETE")
-        .AllowAnyHeader()
-        // Bắt buộc để trình duyệt gửi/nhận cookie auth_token cross-origin (3000 -> 5254).
+        .WithHeaders("Content-Type", "Accept")
         .AllowCredentials()));
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
     options.SwaggerDoc("v1", new OpenApiInfo { Title = "Game API", Version = "v1" });
-    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
-    {
-        Name = "Authorization",
-        Type = SecuritySchemeType.Http,
-        Scheme = "bearer",
-        BearerFormat = "JWT",
-        In = ParameterLocation.Header
-    });
-    options.AddSecurityRequirement(new OpenApiSecurityRequirement
-    {
-        [new OpenApiSecurityScheme { Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" } }] = []
-    });
 });
 
 var connectionString = builder.Configuration.GetConnectionString("Default")
@@ -58,12 +53,12 @@ builder.Services.AddScoped<CharacterService>();
 builder.Services.AddScoped<TopupService>();
 builder.Services.AddScoped<AdminService>();
 
-// Danh tính tiến trình: sinh mới mỗi lần khởi động -> token cũ bị từ chối sau restart.
+// Singleton để giữ cùng ServerIdentity và bảng ánh xạ session key suốt vòng đời tiến trình
 builder.Services.AddSingleton<ServerIdentity>();
-// Mã hoá/giải mã cookie auth_token (AES-256-GCM + HKDF-SHA256 từ Jwt:Key).
 builder.Services.AddSingleton<AuthTokenProtector>();
 
-var jwtKey = builder.Configuration["Jwt:Key"] ?? throw new InvalidOperationException("Jwt:Key is not configured.");
+var jwtKey = builder.Configuration["Jwt:Key"]
+    ?? throw new InvalidOperationException("Jwt:Key is not configured.");
 if (Encoding.UTF8.GetByteCount(jwtKey) < 32)
     throw new InvalidOperationException("Jwt:Key must be at least 32 bytes.");
 
@@ -77,42 +72,73 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
         IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
         ValidateLifetime = true,
         ClockSkew = TimeSpan.Zero,
-        RoleClaimType = System.Security.Claims.ClaimTypes.Role
+        RoleClaimType = ClaimTypes.Role
     };
 
     options.Events = new JwtBearerEvents
     {
-        // Trình duyệt gửi token qua cookie HttpOnly đã mã hoá, không qua header.
         OnMessageReceived = context =>
         {
+            // Chặn đọc trực tiếp Authorization header; chỉ lấy JWT nội bộ từ session key hợp lệ
+            context.Token = null;
+
             var protector = context.HttpContext.RequestServices.GetRequiredService<AuthTokenProtector>();
             var cookie = context.Request.Cookies[AuthTokenProtector.CookieName];
             var jwt = protector.TryUnprotect(cookie);
-            if (jwt is not null)
-                context.Token = jwt;
 
+            if (string.IsNullOrEmpty(jwt))
+            {
+                context.NoResult();
+                return Task.CompletedTask;
+            }
+
+            context.Token = jwt;
             return Task.CompletedTask;
         },
 
-        // Lớp bảo vệ thứ hai: token mang claim "sid" phải khớp tiến trình server hiện tại.
-        // Nhờ vậy cả cookie lẫn Bearer token phát ra trước restart đều bị từ chối (401).
         OnTokenValidated = context =>
         {
             var serverIdentity = context.HttpContext.RequestServices.GetRequiredService<ServerIdentity>();
             var tokenServerId = context.Principal?.FindFirst(AuthService.ServerIdentityClaim)?.Value;
 
-            if (!string.Equals(tokenServerId, serverIdentity.Id, StringComparison.Ordinal))
+            if (!AuthService.IsSameServerIdentity(tokenServerId, serverIdentity.Id))
                 context.Fail("Token was issued by a previous server process.");
 
             return Task.CompletedTask;
+        },
+
+        OnAuthenticationFailed = context =>
+        {
+            var logger = context.HttpContext.RequestServices
+                .GetRequiredService<ILoggerFactory>()
+                .CreateLogger("GameApi.Auth");
+            logger.LogDebug(
+                "Authentication failed: {Reason}",
+                TokenRedactor.Redact(context.Exception.Message));
+            return Task.CompletedTask;
+        },
+
+        OnChallenge = async context =>
+        {
+            context.HandleResponse();
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            context.Response.ContentType = "application/json; charset=utf-8";
+            await context.Response.WriteAsJsonAsync(new { message = "Chưa đăng nhập hoặc phiên đã hết hạn." });
+        },
+
+        OnForbidden = async context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.ContentType = "application/json; charset=utf-8";
+            await context.Response.WriteAsJsonAsync(new { message = "Bạn không có quyền truy cập." });
         }
     };
 });
+
 builder.Services.AddAuthorization();
 
 var app = builder.Build();
 
-// Mục 7.3 bước 3: ngay sau Migrate (cùng scope) gọi EnsureAdmin để tạo tài khoản admin đầu tiên.
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -122,25 +148,109 @@ using (var scope = app.Services.CreateScope())
     await authService.EnsureAdminAsync();
 }
 
+// Lưới an toàn cuối: đặt trước UseExceptionHandler để quét cả response 500
+app.UseMiddleware<TokenLeakGuardMiddleware>();
+
 app.UseExceptionHandler(exceptionApp =>
 {
     exceptionApp.Run(async context =>
     {
+        var feature = context.Features.Get<IExceptionHandlerFeature>();
+        if (feature?.Error is { } error)
+        {
+            var logger = context.RequestServices
+                .GetRequiredService<ILoggerFactory>()
+                .CreateLogger("GameApi.UnhandledException");
+
+            logger.LogError(
+                "Unhandled exception for {Method} {Path}: {Exception}",
+                context.Request.Method,
+                TokenRedactor.Redact(context.Request.Path.Value),
+                TokenRedactor.RedactException(error));
+        }
+
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
         context.Response.ContentType = "application/json; charset=utf-8";
         await context.Response.WriteAsJsonAsync(new { message = "Đã xảy ra lỗi trên máy chủ." });
     });
 });
 
-app.UseSwagger();
-app.UseSwaggerUI();
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+
+    app.MapGet("/api/__diagnostics/throw", () =>
+    {
+        const string rawJwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkaWFnbm9zdGljIn0." +
+            "c2lnbmF0dXJlLWZvci1yZWRhY3Rpb24tdGVzdA";
+        var sessionKey = "key_" + new string('Q', 44);
+
+        throw new InvalidOperationException(
+            $"Diagnostic failure. token={rawJwt} Cookie: auth_token={sessionKey} " +
+            $"Authorization: Bearer {rawJwt}");
+    }).AllowAnonymous();
+
+    app.MapGet("/api/__diagnostics/echo-token", () =>
+    {
+        const string rawJwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkaWFnbm9zdGljIn0." +
+            "c2lnbmF0dXJlLWZvci1yZWRhY3Rpb24tdGVzdA";
+
+        return Results.Ok(new
+        {
+            username = "diagnostic",
+            token = rawJwt,
+            authToken = "key_" + new string('Q', 44),
+            authorization = "Bearer " + rawJwt
+        });
+    }).AllowAnonymous();
+
+    app.MapGet("/api/__diagnostics/expired-cookie", (
+        HttpContext http,
+        ServerIdentity serverIdentity,
+        AuthTokenProtector protector) =>
+    {
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
+        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        var expiredJwt = new JwtSecurityToken(
+            claims:
+            [
+                new Claim(ClaimTypes.NameIdentifier, "1"),
+                new Claim(ClaimTypes.Name, "admin"),
+                new Claim(ClaimTypes.Role, "Admin"),
+                new Claim(AuthService.ServerIdentityClaim, serverIdentity.Id)
+            ],
+            notBefore: DateTime.UtcNow.AddHours(-3),
+            expires: DateTime.UtcNow.AddHours(-2),
+            signingCredentials: credentials);
+
+        var rawJwt = new JwtSecurityTokenHandler().WriteToken(expiredJwt);
+
+        http.Response.Cookies.Append(
+            AuthTokenProtector.CookieName,
+            protector.Protect(rawJwt),
+            protector.CreateCookieOptions(http.Request));
+
+        return Results.Ok(new
+        {
+            note = "Đã đặt session key trỏ tới JWT hết hạn. Gọi /api/auth/me để thấy bị từ chối 401."
+        });
+    }).AllowAnonymous();
+}
+
 app.UseCors("fe");
+
+// Vì cookie phiên là SameSite=None (API khác host Frontend), bù lại bằng kiểm tra Origin/Referer.
+app.UseMiddleware<CsrfOriginGuardMiddleware>();
+
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 app.Run();
 
-/// <summary>Serialize DateTime dạng UTC (có hậu tố Z) kể cả khi Kind là Unspecified.</summary>
 internal sealed class UtcDateTimeConverter : JsonConverter<DateTime>
 {
     public override DateTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)

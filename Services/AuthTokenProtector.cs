@@ -1,161 +1,205 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace GameApi.Services;
 
 /// <summary>
-/// Mã hoá giá trị cookie <c>auth_token</c> bằng AES-256-GCM, dẫn xuất khoá qua HKDF-SHA256
-/// và gắn <c>ServerIdentity</c> để vô hiệu hoá cookie cũ sau khi server khởi động lại.
+/// Quản lý phiên xác thực bằng Opaque Session Key (<c>key_&lt;random&gt;</c>):
+/// client chỉ giữ key ngẫu nhiên, còn JWT gốc được lưu trong bộ nhớ server
+/// gắn với <see cref="ServerIdentity"/> và thời hạn sống.
 /// </summary>
 public sealed class AuthTokenProtector
 {
     public const string CookieName = "auth_token";
-    public const string CookiePrefix = "sess_";
+    public const string CookiePrefix = "key_";
 
-    private const int NonceSize = 12;
-    private const int TagSize = 16;
-    private const int KeySize = 32;
+    private const int KeyRandomBytes = 32;
+    private const int MaxActiveKeys = 100_000;
+    private static readonly TimeSpan DefaultLifetime = TimeSpan.FromDays(1);
 
-    private static readonly byte[] CookieSalt = Encoding.UTF8.GetBytes("GameApi.auth_token.salt.v1");
-    private static readonly byte[] CookieInfo = Encoding.UTF8.GetBytes("GameApi.auth_token.aes-256-gcm.v1");
-
-    private readonly byte[] _key;
+    private readonly ConcurrentDictionary<string, SessionEntry> _sessions = new(StringComparer.Ordinal);
     private readonly ServerIdentity _serverIdentity;
     private readonly ILogger<AuthTokenProtector> _logger;
 
+    private sealed record SessionEntry(string Jwt, string ServerId, DateTimeOffset ExpiresAt);
+
     public AuthTokenProtector(
-        IConfiguration configuration,
         ServerIdentity serverIdentity,
         ILogger<AuthTokenProtector> logger)
     {
-        // Lưu tham chiếu ServerIdentity và logger để kiểm tra phiên theo tiến trình server
-        _serverIdentity = serverIdentity;
-        _logger = logger;
-
-        // Lấy Jwt:Key từ cấu hình và dẫn xuất khoá mã hoá 32 byte riêng biệt qua HKDF-SHA256
-        var jwtKey = configuration["Jwt:Key"]
-            ?? throw new InvalidOperationException("Jwt:Key is not configured.");
-        _key = DeriveKey(jwtKey);
+        _serverIdentity = serverIdentity ?? throw new ArgumentNullException(nameof(serverIdentity));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
-    /// <summary>Dẫn xuất khoá AES-256 32 byte từ Jwt:Key theo chuẩn HKDF-SHA256.</summary>
-    private static byte[] DeriveKey(string jwtKey)
+    /// <summary>Che key/token khi ghi log thông qua nguồn che token thống nhất.</summary>
+    public static string MaskToken(string? token) => TokenRedactor.MaskToken(token);
+
+    /// <summary>Tạo key ngẫu nhiên ánh xạ tới JWT trên server và trả về <c>key_&lt;base64url&gt;</c>.</summary>
+    public string Protect(string token)
     {
-        var ikm = Encoding.UTF8.GetBytes(jwtKey);
-        return HKDF.DeriveKey(HashAlgorithmName.SHA256, ikm, KeySize, CookieSalt, CookieInfo);
-    }
+        ArgumentException.ThrowIfNullOrEmpty(token);
 
-    /// <summary>Bọc JWT thành giá trị cookie dạng <c>sess_&lt;base64url&gt;</c> kèm ServerIdentity.</summary>
-    public string Protect(string jwt)
-    {
-        // Ghép serverId hiện tại với jwt để ràng buộc token vào đúng lần chạy server này
-        var plaintext = Encoding.UTF8.GetBytes($"{_serverIdentity.Id}|{jwt}");
-        var nonce = RandomNumberGenerator.GetBytes(NonceSize);
-        var ciphertext = new byte[plaintext.Length];
-        var tag = new byte[TagSize];
+        CleanupExpiredOrOverflow();
 
-        // Mã hoá dữ liệu và sinh thẻ xác thực toàn vẹn (tag) bằng AES-256-GCM
-        using var aes = new AesGcm(_key, TagSize);
-        aes.Encrypt(nonce, plaintext, ciphertext, tag);
+        var randomBytes = RandomNumberGenerator.GetBytes(KeyRandomBytes);
+        var opaqueKey = CookiePrefix + ToBase64Url(randomBytes);
+        var entry = new SessionEntry(
+            Jwt: token,
+            ServerId: _serverIdentity.Id,
+            ExpiresAt: DateTimeOffset.UtcNow.Add(DefaultLifetime));
 
-        // Đóng gói [nonce (12B) + tag (16B) + ciphertext] vào một mảng byte duy nhất
-        var envelope = new byte[NonceSize + TagSize + ciphertext.Length];
-        nonce.CopyTo(envelope, 0);
-        tag.CopyTo(envelope, NonceSize);
-        ciphertext.CopyTo(envelope, NonceSize + TagSize);
-
-        return CookiePrefix + Base64UrlEncode(envelope);
+        _sessions[opaqueKey] = entry;
+        return opaqueKey;
     }
 
     /// <summary>
-    /// Giải mã cookie và đối chiếu ServerIdentity. Trả về null nếu dữ liệu hỏng,
-    /// bị sửa đổi hoặc thuộc về lần chạy server trước đó.
+    /// Tra cứu key và trả về JWT nội bộ nếu key tồn tại, chưa hết hạn
+    /// và thuộc đúng <see cref="ServerIdentity"/> hiện tại.
     /// </summary>
     public string? TryUnprotect(string? cookieValue)
     {
-        // Từ chối sớm nếu rỗng hoặc không bắt đầu bằng tiền tố sess_
-        if (string.IsNullOrWhiteSpace(cookieValue)
-            || !cookieValue.StartsWith(CookiePrefix, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(cookieValue))
         {
+            _logger.LogDebug(
+                "Auth key rejected: missing or blank value ({MaskedValue}).",
+                MaskToken(cookieValue));
             return null;
         }
 
-        byte[] envelope;
-        try
+        if (!cookieValue.StartsWith(CookiePrefix, StringComparison.Ordinal))
         {
-            // Cắt bỏ tiền tố sess_ và giải mã Base64Url về mảng byte đóng gói
-            envelope = Base64UrlDecode(cookieValue[CookiePrefix.Length..]);
-        }
-        catch (FormatException)
-        {
+            _logger.LogDebug(
+                "Auth key rejected: invalid prefix ({MaskedValue}).",
+                MaskToken(cookieValue));
             return null;
         }
 
-        // Độ dài tối thiểu phải lớn hơn 12 byte nonce + 16 byte tag
-        if (envelope.Length <= NonceSize + TagSize)
-            return null;
-
-        var nonce = envelope.AsSpan(0, NonceSize);
-        var tag = envelope.AsSpan(NonceSize, TagSize);
-        var ciphertext = envelope.AsSpan(NonceSize + TagSize);
-        var plaintext = new byte[ciphertext.Length];
-
-        try
+        if (!_sessions.TryGetValue(cookieValue, out var entry))
         {
-            // Giải mã và xác thực tag; nếu bị sửa đổi sẽ ném CryptographicException
-            using var aes = new AesGcm(_key, TagSize);
-            aes.Decrypt(nonce, ciphertext, tag, plaintext);
-        }
-        catch (CryptographicException)
-        {
+            _logger.LogDebug(
+                "Auth key rejected: unknown or revoked session key ({MaskedValue}).",
+                MaskToken(cookieValue));
             return null;
         }
 
-        // Tách serverId và jwt từ chuỗi "{serverIdentity}|{jwt}"
-        var decoded = Encoding.UTF8.GetString(plaintext);
-        var separator = decoded.IndexOf('|');
-        if (separator <= 0)
-            return null;
-
-        var tokenServerId = decoded[..separator];
-        var currentServerIdBytes = Encoding.UTF8.GetBytes(_serverIdentity.Id);
-        var tokenServerIdBytes = Encoding.UTF8.GetBytes(tokenServerId);
-
-        // So sánh hằng thời gian để chống timing attack khi kiểm tra ServerIdentity
-        if (!CryptographicOperations.FixedTimeEquals(tokenServerIdBytes, currentServerIdBytes))
+        if (DateTimeOffset.UtcNow >= entry.ExpiresAt)
         {
-            _logger.LogDebug("Rejected auth cookie issued by a previous server process.");
+            _sessions.TryRemove(cookieValue, out _);
+            _logger.LogDebug(
+                "Auth key rejected: expired session key ({MaskedValue}).",
+                MaskToken(cookieValue));
             return null;
         }
 
-        return decoded[(separator + 1)..];
+        if (!AuthService.IsSameServerIdentity(entry.ServerId, _serverIdentity.Id))
+        {
+            _sessions.TryRemove(cookieValue, out _);
+            _logger.LogDebug(
+                "Auth key rejected: issued by a previous server process ({MaskedValue}).",
+                MaskToken(cookieValue));
+            return null;
+        }
+
+        if (!TokenRedactor.LooksLikeJwt(entry.Jwt))
+        {
+            _sessions.TryRemove(cookieValue, out _);
+            _logger.LogDebug(
+                "Auth key rejected: stored payload is not a valid JWT ({MaskedValue}).",
+                MaskToken(cookieValue));
+            return null;
+        }
+
+        return entry.Jwt;
     }
 
-    /// <summary>Tạo thuộc tính cookie HttpOnly dùng chung khi cấp hoặc xoá cookie.</summary>
-    public CookieOptions CreateCookieOptions(HttpRequest request) => new()
+    /// <summary>Thu hồi ngay một session key khi người dùng đăng xuất.</summary>
+    public void Revoke(string? cookieValue)
     {
-        HttpOnly = true,
-        Secure = request.IsHttps,
-        SameSite = SameSiteMode.Lax,
-        Path = "/",
-        IsEssential = true
-    };
+        if (string.IsNullOrWhiteSpace(cookieValue))
+            return;
 
-    // Chuyển mảng byte nhị phân sang chuỗi Base64Url không có ký tự '=' padding
-    private static string Base64UrlEncode(byte[] bytes) =>
-        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-
-    // Khôi phục chuỗi Base64Url về mảng byte nhị phân
-    private static byte[] Base64UrlDecode(string value)
-    {
-        var padded = value.Replace('-', '+').Replace('_', '/');
-        padded += (padded.Length % 4) switch
+        if (_sessions.TryRemove(cookieValue, out _))
         {
-            2 => "==",
-            3 => "=",
-            0 => string.Empty,
-            _ => throw new FormatException()
+            _logger.LogDebug("Revoked session key ({MaskedValue}).", MaskToken(cookieValue));
+        }
+    }
+
+    /// <summary>Tạo CookieOptions HttpOnly dùng chung khi cấp hoặc xoá cookie.</summary>
+    /// <remarks>
+    /// Cookie phải gửi được từ Frontend (ví dụ <c>http://localhost:3000</c>) tới API.
+    /// Khi API nằm ở host khác Frontend (ví dụ <c>http://127.0.0.1:5254</c>) thì cookie là
+    /// cross-site, nên bắt buộc <c>SameSite=None</c> và kèm <c>Secure</c> — trình duyệt
+    /// chấp nhận <c>Secure</c> trên loopback dù scheme là http (đã kiểm chứng Chromium/Edge).
+    /// Khi API cùng host Frontend thì giữ <c>SameSite=Lax</c> như trước.
+    /// </remarks>
+    public CookieOptions CreateCookieOptions(HttpRequest request)
+    {
+        var crossSite = IsCrossSite(request);
+
+        return new CookieOptions
+        {
+            HttpOnly = true,
+            // SameSite=None bắt buộc phải có Secure, nếu thiếu trình duyệt sẽ loại bỏ cookie.
+            Secure = request.IsHttps || crossSite,
+            SameSite = crossSite ? SameSiteMode.None : SameSiteMode.Lax,
+            Path = "/",
+            MaxAge = DefaultLifetime,
+            IsEssential = true
         };
-        return Convert.FromBase64String(padded);
     }
+
+    /// <summary>
+    /// Cookie có phải cross-site không: so host của API với host của origin đang gọi.
+    /// </summary>
+    /// <remarks>
+    /// Phải so với <c>Origin</c> thật của request, KHÔNG so với danh sách origin được phép —
+    /// nếu không, khi API và Frontend cùng host (đều nằm trong danh sách) sẽ bị nhận nhầm
+    /// là same-site và cookie bị đặt <c>SameSite=Lax</c> nên trình duyệt không gửi kèm.
+    /// </remarks>
+    public static bool IsCrossSite(HttpRequest request)
+    {
+        var apiHost = request.Host.Host;
+        if (string.IsNullOrEmpty(apiHost))
+            return false;
+
+        var origin = request.Headers.Origin.ToString();
+        if (string.IsNullOrEmpty(origin) || !Uri.TryCreate(origin, UriKind.Absolute, out var originUri))
+            return false; // Không có Origin => request cùng origin (hoặc không phải trình duyệt).
+
+        return !string.Equals(originUri.Host, apiHost, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void CleanupExpiredOrOverflow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var pair in _sessions)
+        {
+            if (now >= pair.Value.ExpiresAt)
+            {
+                _sessions.TryRemove(pair.Key, out _);
+            }
+        }
+
+        if (_sessions.Count >= MaxActiveKeys)
+        {
+            // Xoá bớt các key sớm hết hạn nhất để giữ bộ nhớ ổn định
+            var oldestKeys = _sessions
+                .OrderBy(static p => p.Value.ExpiresAt)
+                .Take(_sessions.Count - MaxActiveKeys + 1)
+                .Select(static p => p.Key)
+                .ToArray();
+
+            foreach (var key in oldestKeys)
+            {
+                _sessions.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private static string ToBase64Url(byte[] bytes) =>
+        Convert.ToBase64String(bytes)
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
 }
