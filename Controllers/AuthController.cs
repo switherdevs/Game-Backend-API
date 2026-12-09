@@ -29,7 +29,14 @@ public sealed class AuthController(
         if (payload is null)
             return Unauthorized(new { message = "Sai tên đăng nhập hoặc mật khẩu." });
 
-        // Ghi cookie HttpOnly chỉ chứa session key (key_<random>), giấu JWT ở server
+        // Ghi cookie HttpOnly chỉ chứa session key (key_<random>), giấu JWT ở server.
+        // Đồng thời xoá cookie phiên cũ (tên legacy auth_token/token) nếu còn sót từ bản
+        // trước để DevTools không còn hiển thị JWT thô bên cạnh cookie sid mới.
+        var cleanup = tokenProtector.CreateCookieOptions(Request);
+        cleanup.MaxAge = null;
+        Response.Cookies.Delete("auth_token", cleanup);
+        Response.Cookies.Delete("token", cleanup);
+
         var cookieOptions = tokenProtector.CreateCookieOptions(Request);
         Response.Cookies.Append(
             AuthTokenProtector.CookieName,
@@ -48,6 +55,13 @@ public sealed class AuthController(
     {
         var existingCookie = Request.Cookies[AuthTokenProtector.CookieName];
         authService.Logout(existingCookie);
+
+        // Xoá cookie phiên hiện tại (sid) cùng cookie phiên cũ (legacy auth_token/token)
+        // nếu còn sót từ bản trước, tránh JWT thô còn lại trong DevTools.
+        var cleanup = tokenProtector.CreateCookieOptions(Request);
+        cleanup.MaxAge = null;
+        Response.Cookies.Delete("auth_token", cleanup);
+        Response.Cookies.Delete("token", cleanup);
 
         var cookieOptions = tokenProtector.CreateCookieOptions(Request);
         cookieOptions.MaxAge = null;

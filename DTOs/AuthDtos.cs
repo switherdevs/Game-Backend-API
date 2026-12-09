@@ -25,9 +25,4 @@ public sealed class LoginRequest
 
 public sealed record AccountResponse(int Id, string Username, string AccountCode);
 
-/// <summary>
-/// Kết quả đăng nhập. <c>Token</c> chỉ được trả về cho client native (Unity) qua header
-/// <c>X-Client-Type: native</c>; trình duyệt nhận token qua cookie HttpOnly đã mã hoá
-/// nên trường này là null và bị loại bỏ khỏi JSON (xem AuthController.Login).
-/// </summary>
-public sealed record LoginResponse(string? Token, string Username, string Role);
+
