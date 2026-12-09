@@ -27,7 +27,7 @@ public static partial class TokenRedactor
 
     // Cặp tên=giá trị hoặc "tên": "giá trị" chứa token/session/secret
     [GeneratedRegex(
-        @"(?i)\b(auth_token|access_token|id_token|refresh_token|session_id|sessionId|session|token|jwt|secret|credential|api_key|apiKey)\b\s*[:=]\s*""?([^""\s;,}&\[\]\u0001]{4,})",
+        @"(?i)\b(sid|auth_token|access_token|id_token|refresh_token|session_id|sessionId|session|token|jwt|secret|credential|api_key|apiKey)\b\s*[:=]\s*""?([^""\s;,}&\[\]\u0001]{4,})",
         RegexOptions.CultureInvariant)]
     private static partial Regex NamedSecretRegex();
 

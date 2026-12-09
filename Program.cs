@@ -178,39 +178,6 @@ if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
-
-    app.MapGet("/api/__diagnostics/expired-cookie", (
-        HttpContext http,
-        ServerIdentity serverIdentity,
-        AuthTokenProtector protector) =>
-    {
-        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
-        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
-
-        var expiredJwt = new JwtSecurityToken(
-            claims:
-            [
-                new Claim(ClaimTypes.NameIdentifier, "1"),
-                new Claim(ClaimTypes.Name, "admin"),
-                new Claim(ClaimTypes.Role, "Admin"),
-                new Claim(AuthService.ServerIdentityClaim, serverIdentity.Id)
-            ],
-            notBefore: DateTime.UtcNow.AddHours(-3),
-            expires: DateTime.UtcNow.AddHours(-2),
-            signingCredentials: credentials);
-
-        var rawJwt = new JwtSecurityTokenHandler().WriteToken(expiredJwt);
-
-        http.Response.Cookies.Append(
-            AuthTokenProtector.CookieName,
-            protector.Protect(rawJwt),
-            protector.CreateCookieOptions(http.Request));
-
-        return Results.Ok(new
-        {
-            note = "Đã đặt session key trỏ tới JWT hết hạn. Gọi /api/auth/me để thấy bị từ chối 401."
-        });
-    }).AllowAnonymous();
 }
 
 app.UseCors("fe");

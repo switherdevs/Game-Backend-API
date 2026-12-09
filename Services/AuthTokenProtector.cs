@@ -6,8 +6,8 @@ namespace GameApi.Services;
 
 /// <summary>
 /// Quản lý phiên xác thực bằng Opaque Session Key (<c>key_&lt;random&gt;</c>):
-/// client chỉ giữ key ngẫu nhiên, còn JWT gốc được lưu trong bộ nhớ server
-/// gắn với <see cref="ServerIdentity"/> và thời hạn sống.
+/// client chỉ giữ key ngẫu nhiên trong cookie <c>sid</c>, còn JWT gốc được lưu
+/// trong bộ nhớ server gắn với <see cref="ServerIdentity"/> và thời hạn sống.
 /// </summary>
 public sealed class AuthTokenProtector
 {
