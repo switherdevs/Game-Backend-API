@@ -5,7 +5,7 @@ namespace GameApi.Services;
 
 /// <summary>
 /// Lưới an toàn cuối cùng cho mọi phản hồi HTTP:
-/// 1. Quét và chặn Set-Cookie chứa JWT thô hoặc auth_token không hợp lệ (không phải key_*).
+/// 1. Quét và chặn Set-Cookie chứa JWT thô hoặc cookie phiên không hợp lệ.
 /// 2. Redact body JSON qua TokenRedactor trước khi gửi ra client.
 /// </summary>
 public sealed class TokenLeakGuardMiddleware(
@@ -69,7 +69,7 @@ public sealed class TokenLeakGuardMiddleware(
             if (cookie is null)
                 continue;
 
-            if (ContainsRawJwt(cookie) || IsUnprotectedAuthTokenCookie(cookie))
+            if (ContainsRawJwt(cookie) || IsUnprotectedSessionCookie(cookie))
             {
                 changed = true;
                 _logger.LogCritical(
@@ -88,16 +88,17 @@ public sealed class TokenLeakGuardMiddleware(
         context.Response.Headers[HeaderNames.SetCookie] = rewritten.ToArray();
     }
 
-    private static bool IsUnprotectedAuthTokenCookie(string setCookieHeader)
+    private static bool IsUnprotectedSessionCookie(string setCookieHeader)
     {
+        var trimmed = setCookieHeader.TrimStart();
         var prefix = AuthTokenProtector.CookieName + "=";
-        if (!setCookieHeader.StartsWith(prefix, StringComparison.Ordinal))
+        if (!trimmed.StartsWith(prefix, StringComparison.Ordinal))
             return false;
 
-        var firstSemi = setCookieHeader.IndexOf(';');
+        var firstSemi = trimmed.IndexOf(';');
         var rawValue = firstSemi >= 0
-            ? setCookieHeader[prefix.Length..firstSemi]
-            : setCookieHeader[prefix.Length..];
+            ? trimmed[prefix.Length..firstSemi]
+            : trimmed[prefix.Length..];
 
         // Cho phép xoá cookie (rỗng) hoặc giá trị opaque key_ do AuthTokenProtector cấp
         if (string.IsNullOrEmpty(rawValue))
@@ -108,26 +109,26 @@ public sealed class TokenLeakGuardMiddleware(
 
     private static bool ContainsRawJwt(string value)
     {
-        if (value.Contains("eyJ", StringComparison.Ordinal))
+        if (!value.Contains("eyJ", StringComparison.Ordinal))
+            return false;
+
+        var index = value.IndexOf("eyJ", StringComparison.Ordinal);
+        while (index >= 0)
         {
-            var index = value.IndexOf("eyJ", StringComparison.Ordinal);
-            while (index >= 0)
+            var rest = value.AsSpan(index);
+            var end = 0;
+            var dots = 0;
+
+            while (end < rest.Length && !char.IsWhiteSpace(rest[end]) && rest[end] != ';' && rest[end] != ',')
             {
-                var rest = value.AsSpan(index);
-                var end = 0;
-                var dots = 0;
-
-                while (end < rest.Length && !char.IsWhiteSpace(rest[end]) && rest[end] != ';' && rest[end] != ',')
-                {
-                    if (rest[end] == '.') dots++;
-                    end++;
-                }
-
-                if (dots >= 1 && end > 12)
-                    return true;
-
-                index = value.IndexOf("eyJ", index + 3, StringComparison.Ordinal);
+                if (rest[end] == '.') dots++;
+                end++;
             }
+
+            if (dots == 2 && end > 20)
+                return true;
+
+            index = value.IndexOf("eyJ", index + 3, StringComparison.Ordinal);
         }
 
         return false;
@@ -142,9 +143,8 @@ public sealed class TokenLeakGuardMiddleware(
         private readonly HttpContext _context = context;
         private readonly ILogger _logger = logger;
 
-        private MemoryStream? _buffer = new();
-        private bool _decided;
-        private bool _passthrough;
+        private readonly MemoryStream _buffer = new();
+        private bool _flushed;
 
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -157,70 +157,38 @@ public sealed class TokenLeakGuardMiddleware(
             set => throw new NotSupportedException();
         }
 
-        private void Decide()
+        public override void Write(byte[] buffer, int offset, int count)
+            => _buffer.Write(buffer, offset, count);
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+            => _buffer.Write(buffer);
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => _buffer.WriteAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+            => _buffer.WriteAsync(buffer, cancellationToken);
+
+        public async Task FlushRedactedAsync(CancellationToken cancellationToken)
         {
-            if (_decided)
+            if (_flushed)
                 return;
-            _decided = true;
+            _flushed = true;
+
+            if (_buffer.Length == 0)
+                return;
+
+            _buffer.Position = 0;
 
             var contentType = _context.Response.ContentType;
             var isJson = !string.IsNullOrEmpty(contentType)
                 && contentType.Contains("json", StringComparison.OrdinalIgnoreCase);
 
             if (!isJson)
-                _passthrough = true;
-        }
-
-        public override void Write(byte[] buffer, int offset, int count)
-            => Write(buffer.AsSpan(offset, count));
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            Decide();
-            Buffer(buffer);
-        }
-
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-
-        public override ValueTask WriteAsync(
-            ReadOnlyMemory<byte> buffer,
-            CancellationToken cancellationToken = default)
-            => WriteAsyncCoreAsync(buffer, cancellationToken);
-
-        private async ValueTask WriteAsyncCoreAsync(
-            ReadOnlyMemory<byte> buffer,
-            CancellationToken cancellationToken)
-        {
-            Decide();
-
-            if (_passthrough)
-            {
-                await DrainBufferAsync(redact: false, cancellationToken);
-                await _inner.WriteAsync(buffer, cancellationToken);
-                return;
-            }
-
-            Buffer(buffer.Span);
-        }
-
-        private void Buffer(ReadOnlySpan<byte> buffer)
-        {
-            _buffer ??= new MemoryStream();
-            _buffer.Write(buffer);
-        }
-
-        private async Task DrainBufferAsync(bool redact, CancellationToken cancellationToken)
-        {
-            if (_buffer is null || _buffer.Length == 0)
-                return;
-
-            _buffer.Position = 0;
-
-            if (!redact)
             {
                 await _buffer.CopyToAsync(_inner, cancellationToken);
-                _buffer.SetLength(0);
                 return;
             }
 
@@ -245,30 +213,16 @@ public sealed class TokenLeakGuardMiddleware(
                     TokenRedactor.Redact(_context.Request.Path.Value));
             }
 
-            await _inner.WriteAsync(Encoding.UTF8.GetBytes(redacted), cancellationToken);
-            _buffer.SetLength(0);
-        }
-
-        public async Task FlushRedactedAsync(CancellationToken cancellationToken)
-        {
-            if (_passthrough)
-            {
-                await DrainBufferAsync(redact: false, cancellationToken);
-                return;
-            }
-
-            await DrainBufferAsync(redact: true, cancellationToken);
+            var bytes = Encoding.UTF8.GetBytes(redacted);
+            await _inner.WriteAsync(bytes, cancellationToken);
         }
 
         public override void Flush()
         {
         }
 
-        public override async Task FlushAsync(CancellationToken cancellationToken)
-        {
-            await DrainBufferAsync(redact: !_passthrough, cancellationToken);
-            await _inner.FlushAsync(cancellationToken);
-        }
+        public override Task FlushAsync(CancellationToken cancellationToken)
+            => Task.CompletedTask;
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
@@ -277,14 +231,13 @@ public sealed class TokenLeakGuardMiddleware(
         protected override void Dispose(bool disposing)
         {
             if (disposing)
-                _buffer?.Dispose();
+                _buffer.Dispose();
             base.Dispose(disposing);
         }
 
         public override async ValueTask DisposeAsync()
         {
-            if (_buffer is not null)
-                await _buffer.DisposeAsync();
+            await _buffer.DisposeAsync();
             await base.DisposeAsync();
         }
     }

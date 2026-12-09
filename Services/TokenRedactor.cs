@@ -17,12 +17,11 @@ public static partial class TokenRedactor
         RegexOptions.CultureInvariant)]
     private static partial Regex JwtRegex();
 
-    // Session key opaque lưu trong cookie: key_<base64url> (thiết kế hiện tại)
-    // và sess_<payload> (định dạng cũ, giữ lại để che log/dữ liệu còn sót).
+    // Session key opaque lưu trong cookie: key_<base64url> hoặc sess_<payload>
     [GeneratedRegex(@"(?:sess_|key_)[A-Za-z0-9_\-]{16,}", RegexOptions.CultureInvariant)]
     private static partial Regex ProtectedCookieRegex();
 
-    // Header Authorization Bearer (hoặc Basic/Digest/khác)
+    // Header Authorization Bearer / Basic / Digest
     [GeneratedRegex(@"(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9\-._~+/=]{4,}", RegexOptions.CultureInvariant)]
     private static partial Regex AuthSchemeRegex();
 
@@ -79,35 +78,14 @@ public static partial class TokenRedactor
     }
 
     /// <summary>
-    /// Che một giá trị token duy nhất. JWT thô luôn trả về &lt;redacted-jwt&gt;.
+    /// Che một giá trị token/key đồng nhất bằng fingerprint SHA-256 (không lộ ký tự đầu/đuôi).
     /// </summary>
     public static string MaskToken(string? token)
     {
         if (string.IsNullOrWhiteSpace(token))
             return "<empty>";
 
-        if (token.StartsWith("key_", StringComparison.Ordinal))
-        {
-            var payload = token["key_".Length..];
-            return payload.Length <= 8
-                ? "key_****"
-                : $"key_{payload[..4]}...{payload[^4..]}";
-        }
-
-        if (token.StartsWith("sess_", StringComparison.Ordinal))
-        {
-            var payload = token["sess_".Length..];
-            return payload.Length <= 8
-                ? "sess_****"
-                : $"sess_{payload[..4]}...{payload[^4..]}";
-        }
-
-        if (LooksLikeJwt(token))
-            return "<redacted-jwt>";
-
-        return token.Length <= 8
-            ? "****"
-            : $"{token[..4]}...{token[^4..]}";
+        return Fingerprint(token);
     }
 
     /// <summary>Kiểm tra nhanh một chuỗi có phải JWT 3 phần hay không.</summary>

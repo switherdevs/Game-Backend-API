@@ -11,7 +11,7 @@ namespace GameApi.Services;
 /// </summary>
 public sealed class AuthTokenProtector
 {
-    public const string CookieName = "auth_token";
+    public const string CookieName = "sid";
     public const string CookiePrefix = "key_";
 
     private const int KeyRandomBytes = 32;
@@ -126,13 +126,6 @@ public sealed class AuthTokenProtector
     }
 
     /// <summary>Tạo CookieOptions HttpOnly dùng chung khi cấp hoặc xoá cookie.</summary>
-    /// <remarks>
-    /// Cookie phải gửi được từ Frontend (ví dụ <c>http://localhost:3000</c>) tới API.
-    /// Khi API nằm ở host khác Frontend (ví dụ <c>http://127.0.0.1:5254</c>) thì cookie là
-    /// cross-site, nên bắt buộc <c>SameSite=None</c> và kèm <c>Secure</c> — trình duyệt
-    /// chấp nhận <c>Secure</c> trên loopback dù scheme là http (đã kiểm chứng Chromium/Edge).
-    /// Khi API cùng host Frontend thì giữ <c>SameSite=Lax</c> như trước.
-    /// </remarks>
     public CookieOptions CreateCookieOptions(HttpRequest request)
     {
         var crossSite = IsCrossSite(request);
@@ -140,7 +133,6 @@ public sealed class AuthTokenProtector
         return new CookieOptions
         {
             HttpOnly = true,
-            // SameSite=None bắt buộc phải có Secure, nếu thiếu trình duyệt sẽ loại bỏ cookie.
             Secure = request.IsHttps || crossSite,
             SameSite = crossSite ? SameSiteMode.None : SameSiteMode.Lax,
             Path = "/",
@@ -152,11 +144,6 @@ public sealed class AuthTokenProtector
     /// <summary>
     /// Cookie có phải cross-site không: so host của API với host của origin đang gọi.
     /// </summary>
-    /// <remarks>
-    /// Phải so với <c>Origin</c> thật của request, KHÔNG so với danh sách origin được phép —
-    /// nếu không, khi API và Frontend cùng host (đều nằm trong danh sách) sẽ bị nhận nhầm
-    /// là same-site và cookie bị đặt <c>SameSite=Lax</c> nên trình duyệt không gửi kèm.
-    /// </remarks>
     public static bool IsCrossSite(HttpRequest request)
     {
         var apiHost = request.Host.Host;
@@ -165,7 +152,7 @@ public sealed class AuthTokenProtector
 
         var origin = request.Headers.Origin.ToString();
         if (string.IsNullOrEmpty(origin) || !Uri.TryCreate(origin, UriKind.Absolute, out var originUri))
-            return false; // Không có Origin => request cùng origin (hoặc không phải trình duyệt).
+            return false;
 
         return !string.Equals(originUri.Host, apiHost, StringComparison.OrdinalIgnoreCase);
     }
@@ -183,7 +170,6 @@ public sealed class AuthTokenProtector
 
         if (_sessions.Count >= MaxActiveKeys)
         {
-            // Xoá bớt các key sớm hết hạn nhất để giữ bộ nhớ ổn định
             var oldestKeys = _sessions
                 .OrderBy(static p => p.Value.ExpiresAt)
                 .Take(_sessions.Count - MaxActiveKeys + 1)

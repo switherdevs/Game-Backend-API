@@ -30,7 +30,7 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
     });
 
-// Bật AllowCredentials để trình duyệt gửi kèm cookie auth_token từ Frontend
+// Bật AllowCredentials để trình duyệt gửi kèm cookie phiên từ Frontend
 builder.Services.AddCors(options => options.AddPolicy("fe", policy =>
     policy.WithOrigins(allowedOrigins)
         .WithMethods("GET", "POST", "PUT", "DELETE")
@@ -79,7 +79,6 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
     {
         OnMessageReceived = context =>
         {
-            // Chặn đọc trực tiếp Authorization header; chỉ lấy JWT nội bộ từ session key hợp lệ
             context.Token = null;
 
             var protector = context.HttpContext.RequestServices.GetRequiredService<AuthTokenProtector>();
@@ -180,33 +179,6 @@ if (app.Environment.IsDevelopment())
     app.UseSwagger();
     app.UseSwaggerUI();
 
-    app.MapGet("/api/__diagnostics/throw", () =>
-    {
-        const string rawJwt =
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkaWFnbm9zdGljIn0." +
-            "c2lnbmF0dXJlLWZvci1yZWRhY3Rpb24tdGVzdA";
-        var sessionKey = "key_" + new string('Q', 44);
-
-        throw new InvalidOperationException(
-            $"Diagnostic failure. token={rawJwt} Cookie: auth_token={sessionKey} " +
-            $"Authorization: Bearer {rawJwt}");
-    }).AllowAnonymous();
-
-    app.MapGet("/api/__diagnostics/echo-token", () =>
-    {
-        const string rawJwt =
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkaWFnbm9zdGljIn0." +
-            "c2lnbmF0dXJlLWZvci1yZWRhY3Rpb24tdGVzdA";
-
-        return Results.Ok(new
-        {
-            username = "diagnostic",
-            token = rawJwt,
-            authToken = "key_" + new string('Q', 44),
-            authorization = "Bearer " + rawJwt
-        });
-    }).AllowAnonymous();
-
     app.MapGet("/api/__diagnostics/expired-cookie", (
         HttpContext http,
         ServerIdentity serverIdentity,
@@ -243,7 +215,6 @@ if (app.Environment.IsDevelopment())
 
 app.UseCors("fe");
 
-// Vì cookie phiên là SameSite=None (API khác host Frontend), bù lại bằng kiểm tra Origin/Referer.
 app.UseMiddleware<CsrfOriginGuardMiddleware>();
 
 app.UseAuthentication();
