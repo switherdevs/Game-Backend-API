@@ -27,7 +27,9 @@ builder.Services.AddControllers()
 builder.Services.AddCors(options => options.AddPolicy("fe", policy =>
     policy.WithOrigins(allowedOrigins)
         .WithMethods("GET", "POST", "PUT", "DELETE")
-        .AllowAnyHeader()));
+        .AllowAnyHeader()
+        // Bắt buộc để trình duyệt gửi/nhận cookie auth_token cross-origin (3000 -> 5254).
+        .AllowCredentials()));
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
@@ -56,6 +58,11 @@ builder.Services.AddScoped<CharacterService>();
 builder.Services.AddScoped<TopupService>();
 builder.Services.AddScoped<AdminService>();
 
+// Danh tính tiến trình: sinh mới mỗi lần khởi động -> token cũ bị từ chối sau restart.
+builder.Services.AddSingleton<ServerIdentity>();
+// Mã hoá/giải mã cookie auth_token (AES-256-GCM + HKDF-SHA256 từ Jwt:Key).
+builder.Services.AddSingleton<AuthTokenProtector>();
+
 var jwtKey = builder.Configuration["Jwt:Key"] ?? throw new InvalidOperationException("Jwt:Key is not configured.");
 if (Encoding.UTF8.GetByteCount(jwtKey) < 32)
     throw new InvalidOperationException("Jwt:Key must be at least 32 bytes.");
@@ -71,6 +78,34 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
         ValidateLifetime = true,
         ClockSkew = TimeSpan.Zero,
         RoleClaimType = System.Security.Claims.ClaimTypes.Role
+    };
+
+    options.Events = new JwtBearerEvents
+    {
+        // Trình duyệt gửi token qua cookie HttpOnly đã mã hoá, không qua header.
+        OnMessageReceived = context =>
+        {
+            var protector = context.HttpContext.RequestServices.GetRequiredService<AuthTokenProtector>();
+            var cookie = context.Request.Cookies[AuthTokenProtector.CookieName];
+            var jwt = protector.TryUnprotect(cookie);
+            if (jwt is not null)
+                context.Token = jwt;
+
+            return Task.CompletedTask;
+        },
+
+        // Lớp bảo vệ thứ hai: token mang claim "sid" phải khớp tiến trình server hiện tại.
+        // Nhờ vậy cả cookie lẫn Bearer token phát ra trước restart đều bị từ chối (401).
+        OnTokenValidated = context =>
+        {
+            var serverIdentity = context.HttpContext.RequestServices.GetRequiredService<ServerIdentity>();
+            var tokenServerId = context.Principal?.FindFirst(AuthService.ServerIdentityClaim)?.Value;
+
+            if (!string.Equals(tokenServerId, serverIdentity.Id, StringComparison.Ordinal))
+                context.Fail("Token was issued by a previous server process.");
+
+            return Task.CompletedTask;
+        }
     };
 });
 builder.Services.AddAuthorization();

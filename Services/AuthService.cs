@@ -11,8 +11,15 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace GameApi.Services;
 
-public sealed class AuthService(AppDbContext db, IConfiguration configuration, ILogger<AuthService> logger)
+public sealed class AuthService(
+    AppDbContext db,
+    IConfiguration configuration,
+    ServerIdentity serverIdentity,
+    ILogger<AuthService> logger)
 {
+    /// <summary>Claim mang danh tính tiến trình server, dùng để vô hiệu token sau restart.</summary>
+    public const string ServerIdentityClaim = "sid";
+
     private static readonly char[] CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".ToCharArray();
     private readonly PasswordHasher<Account> passwordHasher = new();
 
@@ -77,7 +84,9 @@ public sealed class AuthService(AppDbContext db, IConfiguration configuration, I
         {
             new Claim(ClaimTypes.NameIdentifier, account.Id.ToString()),
             new Claim(ClaimTypes.Name, account.Username),
-            new Claim(ClaimTypes.Role, roleName)
+            new Claim(ClaimTypes.Role, roleName),
+            // Danh tính tiến trình server: token phát ra trước một lần restart sẽ bị từ chối.
+            new Claim(AuthService.ServerIdentityClaim, serverIdentity.Id)
         };
         var token = new JwtSecurityToken(
             claims: claims,

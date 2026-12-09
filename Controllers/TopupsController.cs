@@ -28,7 +28,6 @@ public sealed class TopupsController(TopupService topupService) : ControllerBase
     }
 
     [HttpGet]
-    [HttpGet("history")]
     public async Task<IActionResult> GetHistory()
     {
         if (CurrentAccountId is not { } accountId)

@@ -24,18 +24,6 @@ public sealed class CharactersController(CharacterService characterService) : Co
         return Ok(await characterService.GetAllAsync(accountId));
     }
 
-    [HttpGet("{id:int}")]
-    [ProducesResponseType<CharacterResponse>(StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> GetById(int id)
-    {
-        if (CurrentAccountId is not { } accountId)
-            return Unauthorized(new { message = "Chưa đăng nhập" });
-
-        var character = await characterService.GetByIdAsync(accountId, id);
-        return character is null ? NotFound(new { message = "Không tìm thấy nhân vật của bạn" }) : Ok(character);
-    }
-
     [HttpPost]
     [ProducesResponseType<CharacterResponse>(StatusCodes.Status201Created)]
     public async Task<IActionResult> Create([FromBody] CreateCharacterRequest request)

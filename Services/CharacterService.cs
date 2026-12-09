@@ -49,15 +49,6 @@ public sealed class CharacterService(AppDbContext db)
             .Select(c => ToResponse(c))
             .ToListAsync();
 
-    public async Task<CharacterResponse?> GetByIdAsync(int accountId, int characterId)
-    {
-        var character = await db.Characters
-            .Include(c => c.CharacterClass)
-            .SingleOrDefaultAsync(c => c.Id == characterId && c.AccountId == accountId);
-
-        return character is null ? null : ToResponse(character);
-    }
-
     public async Task<(bool Success, string? ErrorMessage, CharacterResponse? Character)> RenameAsync(int accountId, int characterId, UpdateCharacterRequest request)
     {
         var character = await db.Characters
