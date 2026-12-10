@@ -91,14 +91,16 @@ public sealed class TokenLeakGuardMiddleware(
     private static bool IsUnprotectedSessionCookie(string setCookieHeader)
     {
         var trimmed = setCookieHeader.TrimStart();
-        var prefix = AuthTokenProtector.CookieName + "=";
-        if (!trimmed.StartsWith(prefix, StringComparison.Ordinal))
+        var cookieName = AuthTokenProtector.CookieName + "=";
+        var cookieStart = trimmed.IndexOf(cookieName, StringComparison.Ordinal);
+        if (cookieStart < 0)
             return false;
 
-        var firstSemi = trimmed.IndexOf(';');
+        var valueStart = cookieStart + cookieName.Length;
+        var firstSemi = trimmed.IndexOf(';', valueStart);
         var rawValue = firstSemi >= 0
-            ? trimmed[prefix.Length..firstSemi]
-            : trimmed[prefix.Length..];
+            ? trimmed[valueStart..firstSemi]
+            : trimmed[valueStart..];
 
         // Cho phép xoá cookie (rỗng) hoặc giá trị opaque key_ do AuthTokenProtector cấp
         if (string.IsNullOrEmpty(rawValue))

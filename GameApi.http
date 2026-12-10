@@ -1,6 +1,19 @@
 @GameApi_HostAddress = http://127.0.0.1:5254
 
-GET {{GameApi_HostAddress}}/weatherforecast/
+### Đăng nhập để nhận cookie sid
+POST {{GameApi_HostAddress}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "admin",
+  "password": "<nhập-mật-khẩu-admin>"
+}
+
+### Lấy hồ sơ phiên hiện tại (dùng cookie sid từ login)
+GET {{GameApi_HostAddress}}/api/auth/me
 Accept: application/json
 
-###
+### Lấy danh sách nhân vật (cần đăng nhập)
+GET {{GameApi_HostAddress}}/api/characters
+Accept: application/json
+
